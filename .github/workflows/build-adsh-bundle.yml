@@ -1,0 +1,171 @@
+name: Build ADSH Prebuilt Bundle
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag (leave empty for auto adsh-<version>)"
+        required: false
+        default: ""
+      skip_browser:
+        description: "Skip Chromium/browser installation"
+        required: false
+        type: boolean
+        default: false
+      skip_computer_use:
+        description: "Skip computer-use binaries"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build self-contained Linux x64 bundle (glibc 2.35+)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd
+
+      - name: Install Hermes Agent as root (HOME=/root)
+        env:
+          SKIP_BROWSER: ${{ inputs.skip_browser }}
+          SKIP_COMPUTER_USE: ${{ inputs.skip_computer_use }}
+        run: |
+          set -euo pipefail
+          curl -fsSL https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scripts/install.sh -o /tmp/hermes-install.sh
+          ARGS=(--non-interactive --verbose)
+          if [ "$SKIP_BROWSER" = "true" ]; then
+            ARGS+=(--skip-browser)
+          fi
+          if [ "$SKIP_COMPUTER_USE" = "true" ]; then
+            ARGS+=(--skip-computer-use)
+          fi
+          sudo env HOME=/root HERMES_HOME=/root/.hermes \
+            PATH="/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+            bash /tmp/hermes-install.sh "${ARGS[@]}"
+
+      - name: Inspect installed layout and strip non-runtime bloat
+        id: inspect
+        run: |
+          set -euo pipefail
+          sudo bash -c '
+            set -euo pipefail
+            export HOME=/root
+            export HERMES_HOME=/root/.hermes
+            export PATH="/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+            echo "=== BEFORE CLEANUP ==="
+            du -sh /root/.hermes /root/.hermes/* /root/.local/share/uv /root/.cache/ms-playwright 2>/dev/null || true
+            ls -la /root/.local/bin 2>/dev/null || true
+
+            VER="$(hermes --version 2>&1 | head -n 1 | tr -cd "[:alnum:]._+- ")"
+            GIT_TAG="$(git -C /root/.hermes/hermes-agent describe --tags --exact-match 2>/dev/null || git -C /root/.hermes/hermes-agent rev-parse --short HEAD 2>/dev/null || echo unknown)"
+            echo "Detected version: $VER (git: $GIT_TAG)"
+            printf "%s\n" "$GIT_TAG" > /root/.hermes/BUNDLE_REF
+            printf "%s\n" "$VER" > /root/.hermes/BUNDLE_VERSION
+            date -u +"%Y-%m-%dT%H:%M:%SZ" > /root/.hermes/BUNDLE_BUILT_AT
+
+            # Remove heavy git history and download caches not needed at runtime
+            rm -rf /root/.hermes/hermes-agent/.git \
+                   /root/.hermes/cache \
+                   /root/.hermes/logs/* \
+                   /root/.hermes/telemetry \
+                   /root/.cache/uv \
+                   /root/.cache/pip
+
+            echo "=== SMOKE TEST AFTER STRIPPING .git & CACHE ==="
+            hermes --version
+            hermes doctor || true
+
+            echo "=== CHECK SYMLINKS IN /root/.local/bin ==="
+            ls -la /root/.local/bin
+
+            echo "=== AFTER CLEANUP ==="
+            du -sh /root/.hermes /root/.hermes/* /root/.local/share/uv /root/.cache/ms-playwright 2>/dev/null || true
+          '
+          GIT_TAG="$(sudo cat /root/.hermes/BUNDLE_REF)"
+          echo "git_tag=${GIT_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Package relocatable /root bundle
+        id: pack
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/bundle-out"
+          mkdir -p "$OUT"
+          sudo bash -c '
+            set -euo pipefail
+            OUT="'"$OUT"'"
+            PATHS=(".hermes")
+            # Include any hermes-related binaries/symlinks created in /root/.local/bin
+            if [ -d /root/.local/bin ]; then
+              for f in /root/.local/bin/*; do
+                [ -e "$f" ] || [ -L "$f" ] || continue
+                base="$(basename "$f")"
+                target="$(readlink "$f" 2>/dev/null || true)"
+                if [[ "$base" == hermes* ]] || [[ "$target" == *".hermes"* ]]; then
+                  PATHS+=(".local/bin/$base")
+                fi
+              done
+            fi
+            # Include uv-managed python or ms-playwright cache ONLY if referenced or present
+            if [ -d /root/.local/share/uv/python ]; then
+              PATHS+=(".local/share/uv/python")
+            fi
+            if [ -d /root/.cache/ms-playwright ]; then
+              PATHS+=(".cache/ms-playwright")
+            fi
+            echo "Packaging paths relative to /root: ${PATHS[*]}"
+            printf "%s\n" "${PATHS[@]}" > "$OUT/bundle-paths.txt"
+            tar --zstd -C /root -cf "$OUT/hermes-adsh-linux-x64.tar.zst" "${PATHS[@]}"
+            chown -R runner:runner "$OUT"
+          '
+          ls -lh "$OUT/hermes-adsh-linux-x64.tar.zst"
+          SIZE_BYTES="$(stat -c%s "$OUT/hermes-adsh-linux-x64.tar.zst")"
+          echo "Archive size: $SIZE_BYTES bytes"
+          # GitHub Release single asset limit is 2 GiB; split if > 1.8 GiB
+          if [ "$SIZE_BYTES" -gt 1932735283 ]; then
+            echo "Archive exceeds 1.8 GiB, splitting into 1500 MiB parts..."
+            split -b 1500m -d -a 2 "$OUT/hermes-adsh-linux-x64.tar.zst" "$OUT/hermes-adsh-linux-x64.tar.zst.part-"
+            rm -f "$OUT/hermes-adsh-linux-x64.tar.zst"
+          fi
+          (
+            cd "$OUT"
+            sha256sum hermes-adsh-linux-x64.tar.zst* | tee SHA256SUMS.txt
+          )
+          echo "out_dir=${OUT}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          GIT_TAG: ${{ steps.inspect.outputs.git_tag }}
+          OUT_DIR: ${{ steps.pack.outputs.out_dir }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-adsh-${GIT_TAG}}"
+          echo "Publishing release tag: $TAG"
+          # Delete existing release/tag with same name if re-building
+          gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
+          NOTES="Prebuilt self-contained Hermes Agent bundle for ADSH (Debian 12+ x86_64, built on Ubuntu 22.04 glibc 2.35).
+
+          - Upstream ref: \`${GIT_TAG}\`
+          - Built at: $(date -u +%Y-%m-%dT%H:%M:%SZ)
+          - Browser included: $([ "${{ inputs.skip_browser }}" = "true" ] && echo "no" || echo "yes")
+
+          ### Deploy on ADSH
+          \`\`\`bash
+          tar --zstd -xf hermes-adsh-linux-x64.tar.zst -C /root
+          \`\`\`"
+          gh release create "$TAG" \
+            "$OUT_DIR"/hermes-adsh-linux-x64.tar.zst* \
+            "$OUT_DIR/SHA256SUMS.txt" \
+            "$OUT_DIR/bundle-paths.txt" \
+            --title "Hermes ADSH Bundle (${GIT_TAG})" \
+            --notes "$NOTES"
