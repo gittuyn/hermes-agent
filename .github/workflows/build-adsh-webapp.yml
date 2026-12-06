@@ -34,12 +34,16 @@ jobs:
           ref: ${{ inputs.upstream_ref }}
           fetch-depth: 1
 
-      - name: Setup Node.js and pnpm from pm/lock.json
+      - name: Setup Node.js 26
+        uses: actions/setup-node@v4
+        with:
+          node-version: 26
+
+      - name: Install pinned pnpm
         run: |
           set -euo pipefail
-          NODE_VER="$(node -p "require('./pm/lock.json').packages.node.version")"
           PNPM_VER="$(node -p "require('./pm/lock.json').packages.pnpm.version")"
-          echo "Using pinned pnpm=$PNPM_VER (lock node=$NODE_VER)"
+          echo "Using pinned pnpm=$PNPM_VER"
           npm install -g "pnpm@${PNPM_VER}"
           node -v
           pnpm -v
