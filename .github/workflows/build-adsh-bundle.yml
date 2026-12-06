@@ -152,7 +152,7 @@ jobs:
           TAG="${INPUT_TAG:-adsh-${GIT_TAG}}"
           echo "Publishing release tag: $TAG"
           # Delete existing release/tag with same name if re-building
-          gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
+          gh release delete "$TAG" -R "${{ github.repository }}" --yes --cleanup-tag 2>/dev/null || true
           NOTES="Prebuilt self-contained Hermes Agent bundle for ADSH (Debian 12+ x86_64, built on Ubuntu 22.04 glibc 2.35).
 
           - Upstream ref: \`${GIT_TAG}\`
@@ -163,7 +163,7 @@ jobs:
           \`\`\`bash
           tar --zstd -xf hermes-adsh-linux-x64.tar.zst -C /root
           \`\`\`"
-          gh release create "$TAG" \
+          gh release create "$TAG" -R "${{ github.repository }}" --target main \
             "$OUT_DIR"/hermes-adsh-linux-x64.tar.zst* \
             "$OUT_DIR/SHA256SUMS.txt" \
             "$OUT_DIR/bundle-paths.txt" \
