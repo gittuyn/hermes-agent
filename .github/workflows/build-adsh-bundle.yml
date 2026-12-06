@@ -65,7 +65,7 @@ jobs:
             du -sh /root/.hermes /root/.hermes/* /root/.local/share/uv /root/.cache/ms-playwright 2>/dev/null || true
             ls -la /root/.local/bin 2>/dev/null || true
 
-            VER="$(hermes --version 2>&1 | head -n 1 | tr -cd "[:alnum:]._+- ")"
+            VER="$((hermes --version 2>&1 || true) | head -n 1 | tr -cd "[:alnum:]._+ -")"
             GIT_TAG="$(git -C /root/.hermes/hermes-agent describe --tags --exact-match 2>/dev/null || git -C /root/.hermes/hermes-agent rev-parse --short HEAD 2>/dev/null || echo unknown)"
             echo "Detected version: $VER (git: $GIT_TAG)"
             printf "%s\n" "$GIT_TAG" > /root/.hermes/BUNDLE_REF
