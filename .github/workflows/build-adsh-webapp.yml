@@ -1,0 +1,72 @@
+name: Build ADSH Desktop Webapp UI
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "Upstream NousResearch/hermes-agent tag or branch"
+        required: false
+        default: "v0.23.6"
+      release_tag:
+        description: "Target Release tag in this repo"
+        required: false
+        default: "adsh-v0.23.6"
+
+permissions:
+  contents: write
+
+jobs:
+  build-webapp:
+    name: Build Desktop Webapp dist-webapp
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+
+    steps:
+      - name: Install zstd
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd
+
+      - name: Shallow checkout upstream hermes-agent
+        uses: actions/checkout@v4
+        with:
+          repository: NousResearch/hermes-agent
+          ref: ${{ inputs.upstream_ref }}
+          fetch-depth: 1
+
+      - name: Setup Node.js and pnpm from pm/lock.json
+        run: |
+          set -euo pipefail
+          NODE_VER="$(node -p "require('./pm/lock.json').packages.node.version")"
+          PNPM_VER="$(node -p "require('./pm/lock.json').packages.pnpm.version")"
+          echo "Using pinned pnpm=$PNPM_VER (lock node=$NODE_VER)"
+          npm install -g "pnpm@${PNPM_VER}"
+          node -v
+          pnpm -v
+
+      - name: Build Desktop Webapp renderer (no Electron)
+        run: |
+          set -euo pipefail
+          node apps/desktop/scripts/build-webapp.mjs
+          ls -la apps/desktop/dist-webapp
+          test -s apps/desktop/dist-webapp/index.html
+
+      - name: Package dist-webapp and upload to Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/webapp-out"
+          mkdir -p "$OUT"
+          tar --zstd -C apps/desktop -cf "$OUT/hermes-webapp-dist.tar.zst" dist-webapp
+          (
+            cd "$OUT"
+            sha256sum hermes-webapp-dist.tar.zst | tee hermes-webapp-dist.sha256
+          )
+          ls -lh "$OUT/hermes-webapp-dist.tar.zst"
+          gh release upload "$TAG" \
+            "$OUT/hermes-webapp-dist.tar.zst" \
+            "$OUT/hermes-webapp-dist.sha256" \
+            -R "${{ github.repository }}" \
+            --clobber
